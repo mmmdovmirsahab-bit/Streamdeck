@@ -1,0 +1,202 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+      - name: Layihəni yarat
+        run: |
+          mkdir -p src/main/java/az/deck
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "deck"
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id "com.android.application" version "8.5.2" }
+          android {
+            namespace "az.deck"
+            compileSdk 34
+            defaultConfig { applicationId "az.deck"; minSdk 28; targetSdk 34; versionCode 1; versionName "1.0" }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+            <application android:label="Deck" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > src/main/java/az/deck/MainActivity.java <<'EOF'
+          package az.deck;
+
+          import android.app.*;
+          import android.bluetooth.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.content.res.Configuration;
+          import android.graphics.Color;
+          import android.os.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+            // ad, növ (k=klaviatura, m=media), modifikator (1 ctrl, 2 shift, 4 alt, 8 win), HID kodu, rəng
+            static final String[] PAGES = {"Yayım", "Montaj", "Ümumi"};
+            static final Object[][][] KEYS = {
+              { {"Səhnə 1",'k',5,0x3A,"#2563eb"}, {"Səhnə 2",'k',5,0x3B,"#2563eb"}, {"Səhnə 3",'k',5,0x3C,"#2563eb"},
+                {"Yayım",'k',5,0x42,"#dc2626"}, {"Yazma",'k',5,0x43,"#dc2626"}, {"Mikrofon",'k',5,0x44,"#d97706"},
+                {"Oynat / saxla",'m',0,0xCD,"#16a34a"}, {"Səs +",'m',0,0xE9,"#16a34a"},
+                {"Səs −",'m',0,0xEA,"#16a34a"}, {"Səssiz",'m',0,0xE2,"#16a34a"} },
+              { {"Oynat / saxla",'k',0,0x2C,"#7c3aed"}, {"Kəs",'k',1,0x0E,"#7c3aed"}, {"Sil, boşluğu bağla",'k',2,0x4C,"#7c3aed"},
+                {"Geri al",'k',1,0x1D,"#475569"}, {"Təkrarla",'k',3,0x1D,"#475569"}, {"Yadda saxla",'k',1,0x16,"#475569"},
+                {"Eksport",'k',1,0x10,"#be185d"}, {"Seçim",'k',0,0x19,"#0f766e"}, {"Ülgüc",'k',0,0x06,"#0f766e"} },
+              { {"Kopyala",'k',1,0x06,"#475569"}, {"Yapışdır",'k',1,0x19,"#475569"}, {"Ekran şəkli",'k',10,0x16,"#0f766e"},
+                {"Pəncərə dəyiş",'k',4,0x2B,"#2563eb"}, {"Masaüstü",'k',8,0x07,"#2563eb"} }
+            };
+            static final int[] DESC = {
+              0x05,0x01,0x09,0x06,0xA1,0x01,0x85,0x01,0x05,0x07,0x19,0xE0,0x29,0xE7,0x15,0x00,0x25,0x01,
+              0x75,0x01,0x95,0x08,0x81,0x02,0x95,0x01,0x75,0x08,0x81,0x01,0x95,0x06,0x75,0x08,0x15,0x00,
+              0x25,0x65,0x05,0x07,0x19,0x00,0x29,0x65,0x81,0x00,0xC0,
+              0x05,0x0C,0x09,0x01,0xA1,0x01,0x85,0x02,0x15,0x00,0x26,0xFF,0x03,0x19,0x00,0x2A,0xFF,0x03,
+              0x75,0x10,0x95,0x01,0x81,0x00,0xC0 };
+
+            BluetoothAdapter adapter; BluetoothHidDevice hid; BluetoothDevice host;
+            final Handler ui = new Handler(Looper.getMainLooper());
+            String status = "Hazırlanır…"; TextView statusView; int page = 0;
+
+            @Override public void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              draw();
+              if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(new String[]{"android.permission.BLUETOOTH_CONNECT", "android.permission.BLUETOOTH_ADVERTISE"}, 1);
+              else start();
+            }
+
+            @Override public void onRequestPermissionsResult(int c, String[] p, int[] r) {
+              if (r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) start(); else say("Bluetooth icazəsi lazımdır");
+            }
+
+            void say(String s) { status = s; ui.post(() -> statusView.setText(s)); }
+
+            void start() {
+              adapter = BluetoothAdapter.getDefaultAdapter();
+              if (adapter == null || !adapter.isEnabled()) { say("Bluetooth-u yandır və tətbiqi yenidən aç"); return; }
+              boolean ok = adapter.getProfileProxy(this, new BluetoothProfile.ServiceListener() {
+                public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                  hid = (BluetoothHidDevice) proxy;
+                  byte[] d = new byte[DESC.length];
+                  for (int i = 0; i < d.length; i++) d[i] = (byte) DESC[i];
+                  hid.registerApp(new BluetoothHidDeviceAppSdpSettings("Deck", "Stream deck", "Deck",
+                      BluetoothHidDevice.SUBCLASS1_COMBO, d), null, null, getMainExecutor(), new BluetoothHidDevice.Callback() {
+                    @Override public void onAppStatusChanged(BluetoothDevice dev, boolean reg) {
+                      say(reg ? "Hazırdır. Qoşul düyməsinə bas" : "Klaviatura rejimi açılmadı");
+                    }
+                    @Override public void onConnectionStateChanged(BluetoothDevice dev, int state) {
+                      host = state == BluetoothProfile.STATE_CONNECTED ? dev : null;
+                      say(host != null ? "Qoşuldu" : "Qoşulu deyil");
+                    }
+                  });
+                }
+                public void onServiceDisconnected(int profile) { hid = null; host = null; say("Qoşulu deyil"); }
+              }, BluetoothProfile.HID_DEVICE);
+              if (!ok) say("Bu telefon Bluetooth klaviaturanı dəstəkləmir");
+            }
+
+            void pickHost() {
+              if (hid == null) { say("Klaviatura rejimi hələ hazır deyil"); return; }
+              List<BluetoothDevice> list = new ArrayList<>(adapter.getBondedDevices());
+              String[] names = new String[list.size()];
+              for (int i = 0; i < names.length; i++) names[i] = list.get(i).getName();
+              new AlertDialog.Builder(this).setTitle("Kompüteri seç")
+                  .setItems(names, (dg, i) -> hid.connect(list.get(i))).show();
+            }
+
+            void press(Object[] k) {
+              if (hid == null || host == null) { say("Əvvəlcə kompüterə qoşul"); return; }
+              boolean media = (char) k[1] == 'm';
+              int code = (int) k[3], id = media ? 2 : 1;
+              byte[] down = new byte[media ? 2 : 8];
+              if (media) down[0] = (byte) code; else { down[0] = (byte) (int) k[2]; down[2] = (byte) code; }
+              hid.sendReport(host, id, down);
+              BluetoothDevice target = host;
+              ui.postDelayed(() -> { if (hid != null) hid.sendReport(target, id, new byte[down.length]); }, 40);
+            }
+
+            Button button(String text, String color, Runnable action) {
+              Button b = new Button(this);
+              b.setText(text); b.setAllCaps(false); b.setTextColor(Color.WHITE);
+              b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.parseColor(color)));
+              b.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); action.run(); });
+              return b;
+            }
+
+            LinearLayout.LayoutParams cell() { return new LinearLayout.LayoutParams(0, -1, 1); }
+
+            void draw() {
+              LinearLayout root = new LinearLayout(this);
+              root.setOrientation(LinearLayout.VERTICAL);
+              root.setBackgroundColor(Color.BLACK);
+              statusView = new TextView(this);
+              statusView.setText(status); statusView.setTextColor(Color.LTGRAY); statusView.setGravity(Gravity.CENTER);
+              root.addView(statusView);
+              LinearLayout bar = new LinearLayout(this);
+              for (int i = 0; i < PAGES.length; i++) {
+                final int n = i;
+                bar.addView(button(PAGES[i], i == page ? "#64748b" : "#27272a", () -> { page = n; draw(); }), new LinearLayout.LayoutParams(0, -2, 1));
+              }
+              root.addView(bar);
+              LinearLayout tools = new LinearLayout(this);
+              tools.addView(button("Qoşul", "#27272a", this::pickHost), new LinearLayout.LayoutParams(0, -2, 1));
+              tools.addView(button("Telefonu görünən et", "#27272a",
+                  () -> startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE))), new LinearLayout.LayoutParams(0, -2, 1));
+              root.addView(tools);
+              int cols = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 4 : 2;
+              Object[][] keys = KEYS[page];
+              for (int r = 0; r < keys.length; r += cols) {
+                LinearLayout row = new LinearLayout(this);
+                for (int c = 0; c < cols; c++) {
+                  if (r + c < keys.length) {
+                    Object[] k = keys[r + c];
+                    row.addView(button((String) k[0], (String) k[4], () -> press(k)), cell());
+                  } else row.addView(new View(this), cell());
+                }
+                root.addView(row, new LinearLayout.LayoutParams(-1, 0, 1));
+              }
+              setContentView(root);
+            }
+
+            @Override public void onConfigurationChanged(Configuration c) { super.onConfigurationChanged(c); draw(); }
+
+            @Override public void onWindowFocusChanged(boolean focus) {
+              super.onWindowFocusChanged(focus);
+              if (focus) getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                  | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION);
+            }
+
+            @Override public void onDestroy() {
+              if (hid != null) { hid.unregisterApp(); adapter.closeProfileProxy(BluetoothProfile.HID_DEVICE, hid); }
+              super.onDestroy();
+            }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: deck-apk, path: build/outputs/apk/debug/deck-debug.apk }
